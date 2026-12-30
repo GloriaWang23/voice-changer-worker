@@ -1,0 +1,5 @@
+#!/bin/bash
+# Boots an image repeatedly through the real Runpod worker path (heartbeat included) with stand-in engines.
+# boot.sh <image> [times]: counts boots whose server answers and reports warm within 12 s.
+ok=0; n=${2:-12}; for i in $(seq $n); do docker rm -f b >/dev/null 2>&1; docker run -d --name b -p 8000:8000 -e SESSION_SECRET=x -e DUMMY=/opt/gw/bin/python -e RUNPOD_AI_API_KEY=x -e RUNPOD_POD_ID=x -e RUNPOD_WEBHOOK_PING=http://127.0.0.1:9/ping/\$RUNPOD_POD_ID -e RUNPOD_WEBHOOK_GET_JOB=http://127.0.0.1:9/job/\$ID "$1" >/dev/null
+for k in $(seq 12); do sleep 1; curl -s -m 2 localhost:8000/ping | grep -q '"warm": true' && { ok=$((ok+1)); break; }; done; done; [ $ok -lt $n ] && docker logs b 2>&1 | tail -5; docker rm -f b >/dev/null; echo "$1 启动 $ok/$n"; [ $ok = $n ]

@@ -32,5 +32,5 @@ jobs:
           until [ "$(gh release view voices-v1 -R "$GITHUB_REPOSITORY" --json assets --jq '[.assets[]|select(.state=="uploaded")]|length')" = 6 ]; do sleep 10; done; gh release download voices-v1 -R "$GITHUB_REPOSITORY" -D v && mv v voices
           docker buildx build -f base.Dockerfile --platform linux/amd64 --provenance=false --output type=image,name=$IMAGE:$T,push=true,oci-mediatypes=true,compression=gzip .
   # gateway alone (no engines): a small image for checking connections
-  lite: {needs: base, runs-on: ubuntu-latest, steps: [{uses: actions/checkout@v4}, {uses: imjasonh/setup-crane@v0.4}, {run: "bash assemble.sh lite"}]}
+  lite: {needs: base, runs-on: ubuntu-latest, steps: [{uses: actions/checkout@v4}, {uses: imjasonh/setup-crane@v0.4}, {run: "bash assemble.sh lite"}, {run: "bash tests/boot.sh $IMAGE:lite-${GITHUB_SHA:0:7}"}, {run: "bash tests/boot.sh $IMAGE:lite-bb718c9 || true"}]}
   image: {needs: [base, engine], runs-on: ubuntu-latest, steps: [{uses: actions/checkout@v4}, {uses: imjasonh/setup-crane@v0.4}, {run: "bash assemble.sh full"}]}

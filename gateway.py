@@ -259,4 +259,8 @@ if __name__ == "__main__":
     if ENV.get("LOCAL"): asyncio.run(serve())
     else:
         import runpod
-        threading.Thread(target=lambda: asyncio.run(serve()), daemon=True).start(); runpod.serverless.start({"handler": handler, "concurrency_modifier": lambda _: 8})
+        threading.Thread(target=lambda: asyncio.run(serve()), daemon=True).start(); t0 = time.time()
+        # The SDK forks a heartbeat process. If that fork lands while an engine is being spawned, it keeps the
+        # spawn pipe open and Popen never returns, freezing the server. So: all engines first, then the SDK.
+        while time.time() - t0 < 60 and not (pool and sum(bool(p.p) for p in pool.ps) + len(pool.err) >= len(ENG)): time.sleep(.02)
+        runpod.serverless.start({"handler": handler, "concurrency_modifier": lambda _: 8})
