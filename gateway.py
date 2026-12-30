@@ -283,11 +283,14 @@ async def handler(job):
         if time.time() - t0 > 400: return {"error": "模型加载超时"}
         await asyncio.sleep(.3)
     s = S.sessions[sid] = dict(last=time.time(), end=None); url = f"https://{ENV.get('RUNPOD_POD_ID')}-{PORT}.proxy.runpod.net"; t0 = time.time(); runpod.serverless.progress_update(job, {"url": url, "failed": pool.err}); log("会话开始", sid, url)
-    while not s["end"]:
-        await asyncio.sleep(.5)
-        if time.time() - t0 > limit: s["end"] = "time limit"
-        elif time.time() - s["last"] > IDLE: s["end"] = "idle"
-    await asyncio.sleep(1); S.sessions.pop(sid, None); log("会话结束", sid, s["end"]); return {"ended": s["end"], "seconds": round(time.time() - t0)}
+    try:
+        while not s["end"]:
+            await asyncio.sleep(.5)
+            if time.time() - t0 > limit: s["end"] = "time limit"
+            elif time.time() - s["last"] > IDLE: s["end"] = "idle"
+        await asyncio.sleep(1)
+    finally: s["end"] = s["end"] or "cancelled"; S.sessions.pop(sid, None)  # a cancelled job must also close its streams
+    log("会话结束", sid, s["end"]); return {"ended": s["end"], "seconds": round(time.time() - t0)}
 if __name__ == "__main__":
     if ENV.get("LOCAL"): asyncio.run(serve())
     else:
