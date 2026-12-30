@@ -1,10 +1,11 @@
 """Runpod queue worker + audio server. One job = one session: the job reports this worker's address,
 clients stream to it with a token signed for that job, and the job ends when the session does."""
-import asyncio, base64, hashlib, hmac, io, json, os, secrets, struct, tempfile, threading, time, traceback
+import asyncio, base64, hashlib, hmac, io, json, os, secrets, struct, subprocess, tempfile, threading, time, traceback
 from collections import deque
 from pathlib import Path
 import numpy as np, soundfile as sf, soxr
 from aiohttp import WSMsgType, web
+import opus
 from pitch import Tracker, estimate
 
 HERE = Path(__file__).parent; ENV = os.environ
@@ -18,7 +19,7 @@ class Oops(Exception): pass
 
 class Proc:
     """An engine process; busy while one stream or file owns it."""
-    def __init__(self, kind): self.kind, self.busy, self.info, self.p = kind, True, None, None
+    def __init__(self, kind): self.kind, self.busy, self.info, self.p, self.spare, self.up = kind, True, None, None, False, asyncio.Event()
     async def start(self):
         env = {**ENV, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "NUMBA_NUM_THREADS": "1", "HF_HOME": "/opt/vc/hf", "HF_HUB_OFFLINE": "1"}; env.pop("SESSION_SECRET", None); env.pop("RUNPOD_AI_API_KEY", None)
         t = time.time(); self.p = await asyncio.create_subprocess_exec(ENG[self.kind][0], "-W", "ignore", str(HERE / "engine.py"), "dummy" if ENV.get("DUMMY") else self.kind, stdin=-1, stdout=-1, env=env, limit=2 ** 22)
@@ -43,21 +44,36 @@ class Proc:
 
 class Pool:
     def __init__(self): self.ps, self.lock, self.err = [], asyncio.Lock(), {}
-    async def get(self, kind):
+    async def get(self, kind, spare=False):
         if kind not in ENG: raise Oops(f"没有这个方案：{kind}")
         async with self.lock:
             self.ps = [p for p in self.ps if p.alive or p.info is None]
             for p in self.ps:
                 if p.kind == kind and not p.busy and p.info: p.busy = True; return p
+            ps = [p for p in self.ps if p.kind == kind and p.spare]
+            if ps: p = ps[0]; p.spare = False  # already loading: this caller takes it over
+        if ps:
+            await p.up.wait()
+            if not p.info: raise Oops(f"{kind} 启动失败")
+            return p
+        async with self.lock:
             if sum(p.kind == kind for p in self.ps) >= ENG[kind][1]: raise Oops(f"{kind} 已满，一张卡最多 {ENG[kind][1]} 路")
             need = ENG[kind][2]; used = lambda: sum(ENG[p.kind][2] for p in self.ps)
             for p in [p for p in self.ps if not p.busy and ENG[p.kind][2]]:  # make room from idle engines
                 if need and used() + need > VRAM: p.kill(); self.ps.remove(p)
             if need and used() + need > VRAM: raise Oops("显存已满，先停掉几路")
-            p = Proc(kind); self.ps.append(p)
+            p = Proc(kind); p.spare = spare; self.ps.append(p)
         try: return await p.start()
         except BaseException:
             p.kill(); self.ps.remove(p) if p in self.ps else None; raise
+        finally: p.up.set()
+    async def spare(self, kind):
+        """A room just took the last ready engine: load the next one now, so the next room starts at once."""
+        if ENG[kind][2] and sum(ENG[p.kind][2] for p in self.ps) + ENG[kind][2] > VRAM or any(p.kind == kind and (not p.busy or p.info is None) for p in self.ps): return
+        try:
+            p = await self.get(kind, True)
+            if p.spare: p.spare = False; self.put(p)
+        except Exception as e: log("备用引擎没起来", kind, repr(e))
     def put(self, p, ok=True):
         p.busy = False
         if not ok: p.kill()
@@ -79,12 +95,21 @@ def check(tok):
     if sid not in S.sessions or S.sessions[sid]["end"]: raise Oops("会话已结束")
     return S.sessions[sid]
 
+def decode(raw):
+    """Any audio (or video) file → mono float32, rate. libsndfile first, ffmpeg for m4a/aac/webm/mp4…"""
+    try: y, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True); return y.mean(1), sr
+    except Exception: pass
+    with tempfile.NamedTemporaryFile() as f:  # a real file: mp4/m4a may need seeking
+        f.write(raw); f.flush(); r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", f.name, "-vn", "-ac", "1", "-ar", "48000", "-t", "600", "-f", "f32le", "-"], capture_output=True, timeout=60)
+    if r.returncode or not r.stdout: raise ValueError("not audio")
+    return np.frombuffer(r.stdout, np.float32).copy(), 48000
+
 def voice_spec(o):
     """→ ({voice, ref}, target median pitch). A custom clip is decoded, cut to 20 s and kept in /tmp only."""
     if o.get("voice") == "custom" or o.get("ref"):
-        try: raw = base64.b64decode(o["ref"], validate=True); y, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+        try: raw = base64.b64decode(o["ref"], validate=True); y, sr = decode(raw)
         except Exception: raise Oops("参考音频读不了")
-        y = y.mean(1)[: 20 * sr]
+        y = y[: 20 * sr]
         if len(y) < 3 * sr: raise Oops("参考音频太短")
         f = Path(tempfile.gettempdir()) / f"ref_{hashlib.sha256(raw).hexdigest()[:20]}.wav"
         if not f.exists(): sf.write(f, soxr.resample(y, sr, 44100), 44100)
@@ -127,12 +152,15 @@ async def stream(req):
         if m.get("type") == "listen":
             r = S.rooms.get(m.get("key"))
             if r is None: raise Oops("这场直播已经结束")
-            r["ws"].add(ws); await ws.send_json(dict(type="ready", rate=r["rate"]))
+            r["ws"].add(ws); await ws.send_json(dict(type="ready", rate=r["rate"], codec=r["codec"]))
             async for _ in ws: pass
             r["ws"].discard(ws); return ws
         if m.get("type") != "start": raise Oops("第一条消息必须是 start")
         sess = check(m.get("token")); rate = int(m.get("rate", 48000)); ch = 2 if m.get("channels") == 2 else 1
         if rate not in (16000, 24000, 32000, 44100, 48000): raise Oops("采样率只支持 16000/24000/32000/44100/48000")
+        zip_ = m.get("codec") == "opus"
+        if zip_ and rate not in opus.RATES: raise Oops("Opus 的采样率只支持 16000/24000/48000")
+        enc, dec = (opus.Encoder(rate), opus.Decoder(rate, ch)) if zip_ else (pcm, None)
         st = dict(engine=m.get("engine"), bypass=False, pitch=clampi(m.get("pitch"), -24, 24), shift=0, dropped=0); st["spec"], st["f0"] = voice_spec(m); trk = Tracker(rate); q = asyncio.Queue()
         async def attach(kind):
             nonlocal pipe, proc
@@ -141,8 +169,8 @@ async def stream(req):
             except BaseException: pool.put(p); raise
             old = proc; proc, pipe = p, Pipe(p, rate, ch); st["engine"] = kind
             if old: pool.put(old)
-        await attach(st["engine"]); key = secrets.token_urlsafe(8); room = S.rooms[key] = dict(ws=set(), rate=rate)
-        await ws.send_json(dict(type="ready", engine=st["engine"], voice=st["spec"]["voice"], rate=rate, listen=key))
+        await attach(st["engine"]); asyncio.ensure_future(pool.spare(st["engine"])); key = secrets.token_urlsafe(8); room = S.rooms[key] = dict(ws=set(), rate=rate, codec="opus" if zip_ else "pcm")
+        await ws.send_json(dict(type="ready", engine=st["engine"], voice=st["spec"]["voice"], rate=rate, codec=room["codec"], listen=key))
         async def work():
             while True:
                 b, owner = await q.get()
@@ -162,8 +190,9 @@ async def stream(req):
                 if want != st["shift"] and st["engine"] in PITCHED: st["shift"] = want; await proc.cmd({"set": {"shift": want}})
                 ms, y, lag = await pipe.run(b, st["bypass"])
                 if y is None or not len(y): continue
-                d = pcm(y); await ws.send_bytes(d)
-                for l in list(room["ws"]):
+                d = enc(y)
+                if d: await ws.send_bytes(d)
+                for l in list(room["ws"]) if d else ():
                     if not l.closed: asyncio.ensure_future(l.send_bytes(d))
                 if lag is not None: await ws.send_json(dict(type="stats", wait_ms=round(max(0, lag - ms), 1), compute_ms=round(ms, 1), shift=st["shift"], queued=q.qsize(), dropped=st["dropped"]))
         def renew():  # blocks still queued for the old pipe are skipped by the owner check
@@ -177,8 +206,12 @@ async def stream(req):
             if r.type == WSMsgType.BINARY:
                 sess["last"] = now = time.time()
                 if sess["end"]: raise Oops("会话已结束")
-                if len(r.data) % (2 * ch): raise Oops("声音数据长度不对，要 16 位 PCM")
-                x = np.frombuffer(r.data, "<i2").astype(np.float32).reshape(-1, ch) / 32768; trk.feed(x[:, 0]); pp = pipe
+                if zip_:
+                    try: x = dec(r.data)
+                    except ValueError: raise Oops("声音数据不对，要「2 字节长度 + Opus 包」")
+                elif len(r.data) % (2 * ch): raise Oops("声音数据长度不对，要 16 位 PCM")
+                else: x = np.frombuffer(r.data, "<i2").astype(np.float32).reshape(-1, ch) / 32768
+                trk.feed(x[:, 0]); pp = pipe
                 for b in pp.feed(x, now): q.put_nowait((b, pp))
                 if q.qsize() * pp.block / pp.sr > 1.5:  # too slow: skip ahead instead of falling further behind
                     old = [q.get_nowait() for _ in range(q.qsize())]; [q.put_nowait(i) for i in old if i[1] is None]; renew()
@@ -212,8 +245,8 @@ async def settle(p):
 async def convert(req):
     sess = check(req.headers.get("Authorization", "")[7:]); f = await req.post(); o = json.loads(f.get("options") or "{}")
     if "audio" not in f: raise Oops("缺少 audio")
-    try: y, sr = sf.read(f["audio"].file, dtype="float32", always_2d=True); y = y.mean(1)
-    except Exception: raise Oops("音频读不了，请用 wav / flac / mp3 / ogg")
+    try: y, sr = await asyncio.to_thread(decode, f["audio"].file.read())
+    except Exception: raise Oops("音频读不了，请换一个文件")
     if len(y) > 180 * sr: raise Oops("最长 3 分钟")
     spec, dst = voice_spec(o); src = estimate(soxr.resample(y, sr, 16000)); p = await pool.get(o.get("engine")); ok = False
     try:
@@ -241,7 +274,7 @@ async def cors(request, handler):
     return r
 async def serve():
     global pool
-    pool = Pool(); app = web.Application(middlewares=[cors], client_max_size=60 * 2 ** 20); app.add_routes([web.get("/ping", ping), web.get("/stream", stream), web.post("/convert", convert), web.post("/end", end)]); r = web.AppRunner(app); await r.setup(); await web.TCPSite(r, "0.0.0.0", PORT).start(); log("监听", PORT); await pool.warm(); await asyncio.Event().wait()
+    pool = Pool(); app = web.Application(middlewares=[cors], client_max_size=60 * 2 ** 20); app.add_routes([web.get("/ping", ping), web.get("/stream", stream), web.post("/convert", convert), web.post("/end", end)]); r = web.AppRunner(app, access_log=None); await r.setup(); await web.TCPSite(r, "0.0.0.0", PORT).start(); log("监听", PORT); await pool.warm(); await asyncio.Event().wait()
 
 async def handler(job):
     import runpod

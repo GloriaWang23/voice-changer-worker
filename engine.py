@@ -6,6 +6,7 @@ Output sample n is the converted input sample n - offset."""
 import json, os, struct, sys, time
 from pathlib import Path
 import numpy as np
+from level import Level
 OUT = os.fdopen(os.dup(1), "wb", buffering=0); os.dup2(2, 1); IN = os.fdopen(os.dup(0), "rb")
 VC = Path(os.environ.get("VC_ROOT", "/opt/vc")); VOICES = Path(os.environ.get("VOICES", "/opt/voices"))
 kind = sys.argv[1]; sys.argv = sys.argv[:1]
@@ -45,15 +46,17 @@ class Xvc:
     """2400 ms window: 2160 history + 120 current + 20 smoothing + 100 future."""
     sr, block, offset = 16000, 1920, 1920
     def __init__(self):
-        home("X-VC"); import torch; from bins import infer_utils as u
+        home("X-VC"); import torch; from bins import infer_utils as u; from scipy.signal import lfilter
+        w = 2 * np.pi * 40 / 16000; al = np.sin(w) / 2 / .707; c = np.cos(w); self.lfilter, self.hp = lfilter, (np.array([(1 + c) / 2, -1 - c, (1 + c) / 2]) / (1 + al), np.array([1 + al, -2 * c, 1 - al]) / (1 + al))  # same 40 Hz high-pass as the file pipeline
         self.torch, self.u = torch, u; self.cfg, self.m, self.dev = u.load_xvc("configs/xvc.yaml", "ckpts/xvc.pt", 0, False); self.cond = {}; self.up = .5 * (1 - torch.cos(torch.pi * torch.linspace(0, 1, 320, device=self.dev)))
     def open(self, o):
         r = str(ref_of(o))
         if r not in self.cond: _, t, c = self.u.load_pair_as_tensors(r, r, self.cfg, self.dev, 1280, False); self.cond[r] = self.u.precompute_conditions(self.m, t, c)
-        self.c = self.cond[r]; self.y = self.torch.zeros(1, 1, 38400, device=self.dev); self.tail = None
+        self.c = self.cond[r]; self.y = self.torch.zeros(1, 1, 38400, device=self.dev); self.tail = None; self.level = Level(); self.zi = np.zeros(2)
     def set(self, o): pass
     def push(self, x):
-        self.y = self.torch.cat([self.y[..., 1920:], self.torch.from_numpy(x).to(self.dev)[None, None]], -1); o = self.u.run_stream_chunk_forward(self.m, self.y, *self.c); w = o[0, 0, 34560:36480].clone()
+        x, self.zi = self.lfilter(*self.hp, x, zi=self.zi); x = x.astype(np.float32); self.y = self.torch.cat([self.y[..., 1920:], self.torch.from_numpy(x).to(self.dev)[None, None]], -1)
+        o = self.u.run_stream_chunk_forward(self.m, (self.y * self.level.gain(x)).clamp(-1, 1), *self.c); w = o[0, 0, 34560:36480].clone()
         if self.tail is not None: w[:320] = self.tail * (1 - self.up) + w[:320] * self.up
         self.tail = o[0, 0, 36480:36800].clone(); return w.float().cpu().numpy()
 
